@@ -7,10 +7,11 @@ from openpilot.cereal import messaging
 from openpilot.common.hardware import COMMA_HARDWARE, HARDWARE
 from openpilot.common.time_helpers import refresh_local_timezone
 from openpilot.common.realtime import Priority, config_realtime_process, drop_realtime, set_core_affinity
+from openpilot.common.version import terms_version, training_version
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.main import MainLayout
 from openpilot.selfdrive.ui.mici.layouts.main import MiciMainLayout
-from openpilot.selfdrive.ui.ui_state import device, ui_state
+from openpilot.selfdrive.ui.ui_state import device, live_params, ui_state
 from openpilot.starpilot.ui.presentation import Profile
 from openpilot.starpilot.ui.startup import select_ui
 from openpilot.starpilot.ui.wheel_input import poll_screen_off_wheel
@@ -51,6 +52,11 @@ def main():
     set_core_affinity(list(cores))
   else:
     config_realtime_process(0, Priority.UI)
+
+  # Force-accept terms and mark training/driver monitoring onboarding complete
+  params_writer = live_params(ui_state.params)
+  params_writer.put("HasAcceptedTerms", terms_version, block=True)
+  params_writer.put("CompletedTrainingVersion", training_version, block=True)
 
   selection = select_ui(Profile.LARGE if BIG_UI else Profile.COMPACT, os.environ)
   print(f"UI: {'StarPilot' if selection.custom else 'upstream'} selected ({selection.reason})", file=sys.stderr, flush=True)
