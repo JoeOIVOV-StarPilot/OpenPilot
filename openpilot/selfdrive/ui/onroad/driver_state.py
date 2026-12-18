@@ -81,6 +81,7 @@ class DriverStateRenderer(Widget):
     self.set_visible(False)
 
   def _render(self, rect):
+    return
     # Set opacity based on active state
     opacity = 0.65 if self.is_active else 0.2
 
