@@ -78,10 +78,10 @@ class DriverStateRenderer(Widget):
     self.engaged_color = rl.Color(26, 242, 66, 255)
     self.disengaged_color = rl.Color(139, 139, 139, 255)
 
-    self.set_visible(False)
+    self.set_visible(lambda: (ui_state.sm["selfdriveState"].alertSize == AlertSize.none and
+                              ui_state.received_since_started("driverStateV2")))
 
   def _render(self, rect):
-    return
     # Set opacity based on active state
     opacity = 0.65 if self.is_active else 0.2
 
