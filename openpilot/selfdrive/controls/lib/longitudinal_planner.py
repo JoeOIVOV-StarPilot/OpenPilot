@@ -240,7 +240,7 @@ class LongitudinalPlanner:
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     if sm['carState'].vCruise != V_CRUISE_UNSET and v_cruise > 0:
-      v_cruise += 1.0 * CV.MPH_TO_MS
+      v_cruise += 0.5 * CV.MPH_TO_MS
     if self.dash_speed is not None:
       car_state = sm['carState']
       self.dash_speed.observe(car_state.vEgo, car_state.vEgoCluster, car_state.aEgo, standstill=car_state.standstill)
