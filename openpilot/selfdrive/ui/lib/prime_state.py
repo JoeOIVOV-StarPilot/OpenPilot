@@ -56,7 +56,7 @@ class PrimeState:
         return PrimeType(int(prime_type_str))
     except (ValueError, TypeError):
       pass
-    return PrimeType.UNKNOWN
+    return PrimeType.NONE
 
   def _fetch_prime_status(self) -> None:
     dongle_id = self._params.get("DongleId")
@@ -72,7 +72,7 @@ class PrimeState:
 
         is_paired = data.get("is_paired", False)
         prime_type = data.get("prime_type", 0)
-        self.set_type(PrimeType(prime_type) if is_paired else PrimeType.UNPAIRED)
+        self.set_type(PrimeType(prime_type) if is_paired else PrimeType.NONE)
         if not is_paired:
           self.set_provider(None, None)
 
