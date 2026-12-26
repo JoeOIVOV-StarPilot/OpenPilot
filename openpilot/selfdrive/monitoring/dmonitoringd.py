@@ -17,8 +17,9 @@ def _read_allow_manumatic(params: Params) -> bool | None:
   if not cp_bytes:
     return None
   from opendbc.car.structs import car
+  from opendbc.car.subaru.values import CAR, FROGGER_ANGLE_SIBLINGS
   with car.CarParams.from_bytes(cp_bytes) as cp:
-    return cp.carFingerprint == "SUBARU_LEGACY_2025"
+    return cp.carFingerprint in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025}
 
 
 def dmonitoringd_thread():
@@ -43,38 +44,26 @@ def dmonitoringd_thread():
       # iterate when model has new output
       continue
 
-    # --- FORCED PASSTHROUGH COMPLIANCE ---
-    # We let standard checks pass as valid so the state system thinks everything is fine.
-    valid = sm.all_checks()
-    
-    # 1. We completely skip calling DM.run_step(sm). 
-    # This prevents openpilot from calculating eye, face, or phone tracking altogether.
-    pass 
+    valid = sm.all_checks(required)
+    aol_engaged = aol_replay and monitoring_lateral_engaged(sm, now_ns=time.monotonic_ns())
+    if demo_mode and sm.valid['driverStateV2']:
+      DM.run_step(sm, demo=True)
+    elif valid:
+      DM.run_step(sm, demo=demo_mode, aol_lateral_engaged=aol_engaged)
 
-    # 2. Generate a clean base state packet directly from the DM engine
-    dat = DM.get_state_packet(valid=True)
-    
-    # 3. Explicitly manipulate the output packet fields before publishing.
-    # This forces the downstream processes (controlsd / selfdrived) to read 
-    # perfect, undistracted metrics.
-    if hasattr(dat, 'driverMonitoringState'):
-      dm_state = dat.driverMonitoringState
-      
-      # Clear awareness penalties and force full awareness status
-      if hasattr(dm_state, 'awareness'):
-        dm_state.awareness = 1.0
-      if hasattr(dm_state, 'isDistracted'):
-        dm_state.isDistracted = False
-      if hasattr(dm_state, 'distractionType'):
-        dm_state.distractionType = 0  # 0 usually corresponds to 'none' or 'normal'
-        
-    # Send the spoofed packet out at the correct 20Hz timing intervals
+    # publish
+    dat = DM.get_state_packet(valid=valid)
     pm.send('driverMonitoringState', dat)
 
-    # load live always-on toggle (keep to maintain normal loop behavior)
+    # load live always-on toggle
     if sm['driverStateV2'].frameId % 40 == 1:
       DM.always_on = params.get_bool("AlwaysOnDM")
       demo_mode = params.get_bool("IsDriverViewEnabled")
+      if not cp_checked:
+        allow_manumatic = _read_allow_manumatic(params)
+        if allow_manumatic is not None:
+          DM.allow_manumatic = allow_manumatic
+          cp_checked = True
 
     # save rhd virtual toggle every 5 mins
     if (sm['driverStateV2'].frameId % 6000 == 0 and not demo_mode and
