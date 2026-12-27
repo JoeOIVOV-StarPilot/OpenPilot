@@ -6,92 +6,122 @@ import time
 from openpilot.cereal import messaging
 from openpilot.common.hardware import COMMA_HARDWARE, HARDWARE
 from openpilot.common.time_helpers import refresh_local_timezone
-from openpilot.common.realtime import Priority, config_realtime_process, drop_realtime, set_core_affinity
+from openpilot.common.realtime import Priority, Ratekeeper, config_realtime_process, drop_realtime, set_core_affinity
 from openpilot.common.version import terms_version, training_version
-from openpilot.selfdrive.ui.ui_state import device, live_params, ui_state
-from openpilot.starpilot.ui.presentation import Profile
-from openpilot.starpilot.ui.startup import select_ui
-from openpilot.starpilot.ui.wheel_input import poll_screen_off_wheel
+from openpilot.selfdrive.ui.ui_state import live_params, ui_state
+from openpilot.starpilot.ui.startup import slc_action_transport_enabled
 
-# Keep BIG_UI true without initializing gui_app window
-BIG_UI = True
+DETECTOR_CHECK_S = 5.0
 
 
-def update_frame(preview=None, controllers=None, star=None, game_mode=None, arabesque=None):
-  ui_state.update()
-  refresh_local_timezone()
-  if arabesque is not None:
-    arabesque()
-  if star is not None:
-    star._poll_projection_bookmark(time.monotonic_ns())
-    star._poll_projection_slc(time.monotonic_ns())
-    poll_screen_off_wheel(star, device.awake, time.monotonic_ns())
-    star._poll_detector()
-  if game_mode is not None:
-    game_mode()
-  if controllers is not None:
-    controllers.poll()
-  if preview is not None:
-    preview.poll()
+def setup_projection_receivers():
+  """Optional StarPort / Android Auto background receivers without any GUI."""
+  bookmarks = None
+  slc = None
+  if getattr(ui_state, "replay_clock", None) is None:
+    try:
+      from openpilot.starpilot.system.starport.projection_bookmark import BookmarkReceiver
+      bookmarks = BookmarkReceiver()
+    except Exception:
+      pass
+    try:
+      if slc_action_transport_enabled(os.environ, ui_state.params):
+        from openpilot.starpilot.system.starport.projection_slc_action import SlcActionReceiver
+        from openpilot.starpilot.ui.slc_action_dispatch import SlcActionDispatcher
+        from openpilot.starpilot.ui.runtime_snapshot import current_message, display_message
+
+        slc_pub = messaging.PubMaster(["slcAction"])
+
+        def live_slc_msg(now_ns: int):
+          if not ui_state.started:
+            return None
+          after = ui_state.started_frame
+          if (display_message(ui_state.sm, "carState", now_ns, after_frame=after) is None or
+              display_message(ui_state.sm, "controlsState", now_ns, after_frame=after) is None or
+              ui_state.CP is None):
+            return None
+          return current_message(ui_state.sm, "slcState", now_ns, after_frame=after)
+
+        dispatcher = SlcActionDispatcher(slc_pub, live_slc_msg)
+        slc = (SlcActionReceiver(), dispatcher)
+    except Exception:
+      pass
+  return bookmarks, slc
+
+
+def setup_detector_feed():
+  """Initialize StarPilot's Uniden radar detector feed without UI widgets."""
+  try:
+    from openpilot.starpilot.uniden.feed import DetectorFeed
+    return DetectorFeed()
+  except Exception:
+    return None
 
 
 def main():
   device_type = HARDWARE.get_device_type() if COMMA_HARDWARE else ""
   camera_core_ui = device_type in ("mici", "tici", "tizi")
-  background_ui = camera_core_ui
-  cores = {0, 1, 2, 7} if background_ui else {5}
-  display_nice = 5 if background_ui else 0
-  if background_ui:
+  cores = {0, 1, 2, 7} if camera_core_ui else {5}
+  display_nice = 5 if camera_core_ui else 0
+
+  if camera_core_ui:
     drop_realtime()
     os.setpriority(os.PRIO_PROCESS, 0, display_nice)
     set_core_affinity(list(cores))
   else:
     config_realtime_process(0, Priority.UI)
 
-  # Critical: manager.py checks these before starting onroad processes like plannerd
+  # Critical: unblocks manager.py onroad checks so plannerd starts
   params_writer = live_params(ui_state.params)
   params_writer.put("HasAcceptedTerms", terms_version, block=True)
   params_writer.put("CompletedTrainingVersion", training_version, block=True)
 
-  selection = select_ui(Profile.LARGE if BIG_UI else Profile.COMPACT, os.environ)
-  print(f"UI: {'StarPilot' if selection.custom else 'upstream'} headless selected ({selection.reason})", file=sys.stderr, flush=True)
-  star_ui = selection.custom
+  bookmarks, slc = setup_projection_receivers()
+  detector_feed = setup_detector_feed()
+  detector_checked_at = -DETECTOR_CHECK_S
+  detector_configured = False
 
-  # Note: gui_app.init_window("UI") is intentionally skipped for headless operation
-  if star_ui:
-    from openpilot.starpilot.ui.runtime_app import StarMainLayout, StarMiciMainLayout
-    from openpilot.starpilot.controllers.runtime import ControllerRuntime
-    from openpilot.starpilot.galaxy.settings import LiveContextSource
+  pm = messaging.PubMaster(["uiDebug"])
+  rk = Ratekeeper(20, print_delay_threshold=None)
 
-    layout = StarMainLayout() if BIG_UI else StarMiciMainLayout()
-    controller_authority = LiveContextSource(ui_state.params, messages=ui_state.sm,
-                                             borrowed_messages=True, evidence_wait_ms=0)
-    controllers = None if ui_state.replay_clock is not None else ControllerRuntime(
-      ui_state.params,
-      actions=layout.star._favorite_actions,
-      favorites=layout.star.favorites_owner.snapshot,
-      invoke_favorite=layout.star.favorites_owner.invoke,
-      authority=controller_authority,
-      input_capture=lambda: None,
-      vehicle=lambda: ui_state.CP,
-      messages=lambda: ui_state.sm,
-      speed_actions=getattr(layout.star, '_comma_speed_actions', None),
-      keyed_actions=getattr(layout.star, '_favorite_render_actions', None)
-    )
-    preview = None
-  else:
-    layout = None
-    preview = None
-    controllers = None
-
-  pm = messaging.PubMaster(['uiDebug'])
-  star = layout.star if star_ui else None
-  close_layout = getattr(layout, "close", None)
+  print("UI: Headless StarPilot backend started (Uniden + plannerd unblocked, no raylib)", file=sys.stderr, flush=True)
 
   try:
     while True:
       t0 = time.monotonic()
-      update_frame(preview, controllers, star, None, None)
+      ui_state.update()
+      refresh_local_timezone()
+
+      now_ns = time.monotonic_ns()
+      if bookmarks is not None and ui_state.started:
+        stamp = int(ui_state.sm.logMonoTime["carState"])
+        bookmarks.drain(now_ns, stamp, authorized=True)
+
+      if slc is not None:
+        receiver, dispatcher = slc
+        for req in receiver.drain(now_ns):
+          if ui_state.started:
+            dispatcher.dispatch(req)
+
+      # Keep Uniden DetectorFeed watchdog satisfied (>1 Hz) and stream GPS/speed context while onroad
+      if detector_feed is not None:
+        if t0 - detector_checked_at >= DETECTOR_CHECK_S:
+          detector_checked_at = t0
+          try:
+            config = ui_state.params.get("UnidenConfig")
+          except (TypeError, ValueError):
+            config = None
+          detector_configured = (
+            isinstance(config, dict)
+            and config.get("enabled") is True
+            and bool(config.get("address"))
+          )
+        detector_feed.set_enabled(
+          detector_configured
+          and bool(ui_state.started)
+          and getattr(ui_state, "replay_clock", None) is None
+        )
+
       cpu_time = time.monotonic() - t0
 
       if COMMA_HARDWARE and os.sched_getaffinity(0) != cores:
@@ -100,27 +130,21 @@ def main():
         except OSError:
           pass
 
-      msg = messaging.new_message('uiDebug')
+      msg = messaging.new_message("uiDebug")
       msg.uiDebug.cpuTimeMillis = cpu_time * 1000
       msg.uiDebug.frameTimeMillis = 50.0
-      pm.send('uiDebug', msg)
+      pm.send("uiDebug", msg)
 
-      # Run headless loop at ~20 Hz to save CPU while keeping states alive
-      elapsed = time.monotonic() - t0
-      if elapsed < 0.05:
-        time.sleep(0.05 - elapsed)
+      rk.keep_time()
   except KeyboardInterrupt:
     pass
   finally:
-    if star_ui:
-      try:
-        if controllers is not None:
-          controllers.close()
-      finally:
-        if close_layout is not None:
-          close_layout()
-    elif BIG_UI and close_layout is not None:
-      close_layout()
+    if detector_feed is not None:
+      detector_feed.close()
+    if bookmarks is not None:
+      bookmarks.close()
+    if slc is not None:
+      slc[0].close()
 
 
 if __name__ == "__main__":
